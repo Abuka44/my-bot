@@ -10,6 +10,7 @@ import {
 	type Rates,
 	UserError,
 } from "./api.ts";
+import { getChatSettings, type Memory, saveChatSettings } from "./settings.ts";
 
 const DEFAULT_CITY = "Алматы";
 const RACE_CITIES = ["Алматы", "Астана", "Шымкент"];
@@ -19,6 +20,7 @@ export const HELP_TEXT = [
 	"Привет! Я знаю погоду в любом городе и курс валют.",
 	"",
 	"Можно писать обычными словами:",
+	"🏠 /city Астана - запомнить мой город (потом /weather покажет его погоду)",
 	"🌤 Астана - погода в городе",
 	"📍 отправьте геолокацию - погода рядом с вами",
 	"💱 курс - курс валют",
@@ -27,8 +29,10 @@ export const HELP_TEXT = [
 	"🏁 гонка Алматы, Лондон, Токио - чей ответ придёт первым",
 	"🪆 матрёшка Шымкент - запросы внутри запросов",
 	"",
-	"Команды: /weather /rates /all /race /matryoshka /help",
+	"Команды: /city /weather /rates /all /race /matryoshka /help",
 ].join("\n");
+
+export const NO_CITY_TEXT = "Напиши /city и свой город";
 
 // ---------- Оформление текста ----------
 
@@ -58,6 +62,28 @@ async function weatherText(city: string): Promise<string> {
 	const place = await findCity(city);
 	const forecast = await getForecast(place);
 	return weatherLines(`Погода: ${place.name}, ${place.country}`, forecast);
+}
+
+// ---------- Запомненный город (Workers KV) ----------
+
+// /city Астана: проверяем, что такой город есть, и сохраняем его в KV под id чата
+async function saveCityText(city: string, memory: Memory | undefined): Promise<string> {
+	if (!city) {
+		return "После команды напиши город, например: /city Астана";
+	}
+	if (!memory) {
+		throw new Error("Память бота (CITY_KV) недоступна");
+	}
+
+	const place = await findCity(city); // если города нет, получится UserError с понятным текстом
+	await saveChatSettings(memory, { city: place.name });
+	return `Запомнил город: ${place.name} ✅\nТеперь /weather покажет погоду для него.`;
+}
+
+// /weather без города: берём город, который этот чат запомнил командой /city
+async function savedCityWeatherText(memory: Memory | undefined): Promise<string> {
+	const settings = memory ? await getChatSettings(memory) : null;
+	return settings ? weatherText(settings.city) : NO_CITY_TEXT;
 }
 
 export async function answerForLocation(latitude: number, longitude: number): Promise<string> {
@@ -235,7 +261,7 @@ function normalize(word: string): string {
 	return word.toLowerCase().replaceAll("ё", "е");
 }
 
-function route(text: string): Promise<string> | string {
+function route(text: string, memory: Memory | undefined): Promise<string> | string {
 	// Убираем эмодзи в начале (их присылают кнопки) и знаки в конце
 	const clean = text
 		.trim()
@@ -257,9 +283,15 @@ function route(text: string): Promise<string> | string {
 		case "салем":
 		case "здравствуйте":
 			return HELP_TEXT;
+		case "city":
+		case "город":
+			return saveCityText(args, memory);
 		case "weather":
-		case "погода":
-			return weatherText(args.replace(/^в\s+/i, "") || DEFAULT_CITY);
+		case "погода": {
+			// Город написан в команде - показываем его, иначе берём запомненный
+			const city = args.replace(/^в\s+/i, "");
+			return city ? weatherText(city) : savedCityWeatherText(memory);
+		}
 		case "rates":
 		case "курс":
 			return ratesText();
@@ -293,10 +325,11 @@ function route(text: string): Promise<string> | string {
 }
 
 // Принимает текст сообщения и возвращает текст ответа
-export function answerFor(text: string): Promise<string> {
+// memory - откуда брать запомненный город чата (в тестах без KV можно не передавать)
+export function answerFor(text: string, memory?: Memory): Promise<string> {
 	// [Promise.try] запускает функцию и всегда даёт Promise: и обычная строка,
 	// и ошибка через throw попадут в одну цепочку
-	return Promise.try(() => route(text)).catch((error: unknown) => {
+	return Promise.try(() => route(text, memory)).catch((error: unknown) => {
 		// [.catch] - ошибки пользователя превращаем в понятный ответ, остальные передаём дальше
 		if (error instanceof UserError) {
 			return error.message;

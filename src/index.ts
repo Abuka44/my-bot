@@ -73,7 +73,7 @@ async function handleUpdate(update: Update | null): Promise<void> {
 	try {
 		reply = message.location
 			? await answerForLocation(message.location.latitude, message.location.longitude)
-			: await answerFor(message.text ?? "");
+			: await answerFor(message.text ?? "", { kv: env.CITY_KV, chatId: message.chat.id });
 	} catch (error) {
 		console.error("Не удалось подготовить ответ:", error);
 		reply = "Не удалось получить данные, попробуйте чуть позже.";

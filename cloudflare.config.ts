@@ -32,6 +32,8 @@ export default defineConfig({
 			BOT_TOKEN: bindings.secret(),
 			// Секрет webhook: по нему Worker отличает запросы Telegram от чужих
 			WEBHOOK_SECRET: bindings.secret(),
+			// Память бота: ключ - id чата, значение - JSON с настройками чата (город)
+			CITY_KV: bindings.kv({ id: "25cb65ea082e41558b1064afddc918ac" }),
 		},
 	},
 });

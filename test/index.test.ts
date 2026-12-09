@@ -1,4 +1,5 @@
 import { SELF } from "cloudflare:test";
+import { env } from "cloudflare:workers";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { answerFor } from "../src/service.ts";
 
@@ -76,8 +77,8 @@ function post(body: string, secret: string | null = "test-secret") {
 	return SELF.fetch("https://example.com/telegram", { method: "POST", headers, body });
 }
 
-function message(text: string, type = "private") {
-	return post(JSON.stringify({ update_id: 1, message: { chat: { id: 42, type }, text } }));
+function message(text: string, type = "private", chatId = 42) {
+	return post(JSON.stringify({ update_id: 1, message: { chat: { id: chatId, type }, text } }));
 }
 
 // Отправляет боту текст и возвращает текст его ответа
@@ -87,14 +88,17 @@ async function ask(text: string, options?: Parameters<typeof stubApis>[0]) {
 	return sent[0]?.body.text ?? "";
 }
 
-afterEach(() => {
+afterEach(async () => {
 	vi.useRealTimers();
 	vi.unstubAllGlobals();
+	// Каждый тест начинает с пустой памяти бота
+	const { keys } = await env.CITY_KV.list();
+	await Promise.all(keys.map((key) => env.CITY_KV.delete(key.name)));
 });
 
-it("/weather отправляет погоду Алматы в тот же чат", async () => {
+it("/weather с городом отправляет погоду в тот же чат", async () => {
 	const sent = stubApis();
-	const response = await message("/weather");
+	const response = await message("/weather Алматы");
 
 	expect(response.status).toBe(200);
 	expect(sent).toEqual([
@@ -103,6 +107,71 @@ it("/weather отправляет погоду Алматы в тот же ча�
 			body: { chat_id: 42, text: "Погода: Алматы, KZ\nТемпература: 4.6 °C\nВетер: 2.7 км/ч" },
 		},
 	]);
+});
+
+it("/weather без запомненного города просит написать /city", async () => {
+	const sent = stubApis();
+	await message("/weather");
+	await message("погода");
+
+	expect(sent.map((item) => item.body.text)).toEqual([
+		"Напиши /city и свой город",
+		"Напиши /city и свой город",
+	]);
+});
+
+it("/city сохраняет город в KV: ключ - id чата, значение - JSON с городом", async () => {
+	const text = await ask("/city Астана");
+
+	expect(text).toContain("Запомнил город: Астана");
+	expect(await env.CITY_KV.get("42")).toBe(JSON.stringify({ city: "Астана" }));
+});
+
+it("после /city команда погоды берёт город из KV", async () => {
+	const sent = stubApis();
+	await message("/city астана");
+	await message("/weather");
+	await message("погода");
+
+	expect(sent[1]?.body.text).toContain("Погода: Астана, XX\nТемпература: -5 °C");
+	expect(sent[2]?.body.text).toBe(sent[1]?.body.text);
+});
+
+it("/weather с городом в команде не зависит от запомненного", async () => {
+	const sent = stubApis();
+	await message("/city Астана");
+	await message("/weather Лондон");
+
+	expect(sent[1]?.body.text).toContain("Погода: Лондон, XX\nТемпература: 10 °C");
+});
+
+it("каждый чат помнит свой город", async () => {
+	const sent = stubApis();
+	await message("/city Астана", "private", 1);
+	await message("/city Лондон", "private", 2);
+	await message("/weather", "private", 1);
+	await message("/weather", "private", 2);
+
+	expect(sent[2]?.body.text).toContain("Погода: Астана");
+	expect(sent[3]?.body.text).toContain("Погода: Лондон");
+});
+
+it("/city не сохраняет город, которого нет", async () => {
+	const text = await ask("/city Абракадабра");
+
+	expect(text).toContain("Не нашёл город «Абракадабра»");
+	expect(await env.CITY_KV.get("42")).toBeNull();
+});
+
+it("/city без города подсказывает, как пользоваться", async () => {
+	expect(await ask("/city")).toBe("После команды напиши город, например: /city Астана");
+	expect(await env.CITY_KV.get("42")).toBeNull();
+});
+
+it("испорченная запись в KV не ломает бота", async () => {
+	await env.CITY_KV.put("42", "это не json");
+
+	expect(await ask("/weather")).toBe("Напиши /city и свой город");
 });
 
 it("понимает название города обычным текстом", async () => {
@@ -229,7 +298,7 @@ it("в группе отвечает только на команды и без 
 
 it("сообщает, если сервис данных недоступен", async () => {
 	const sent = stubApis({ apiDown: true });
-	const response = await message("/weather");
+	const response = await message("/weather Астана");
 
 	expect(response.status).toBe(200);
 	expect(sent[0]?.body.text).toBe("Не удалось получить данные, попробуйте чуть позже.");
@@ -240,7 +309,7 @@ it("не ждёт зависший сервис дольше 5 секунд", as
 	// Promise, который никогда не завершается: так ведёт себя зависший сервер
 	vi.stubGlobal("fetch", () => new Promise<Response>(() => {}));
 
-	const failure = expect(answerFor("/weather")).rejects.toThrow("Нет ответа за 5000 мс");
+	const failure = expect(answerFor("/weather Астана")).rejects.toThrow("Нет ответа за 5000 мс");
 	await vi.advanceTimersByTimeAsync(5000);
 	await failure;
 });
