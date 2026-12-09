@@ -11,11 +11,24 @@ export interface Memory {
 	chatId: number;
 }
 
-// Читает настройки чата. Если их нет (или в KV лежит что-то неожиданное) - null
+// В KV мог оказаться любой текст, поэтому проверяем форму данных сами,
+// а не верим интерфейсу: это объект, а в нём city - непустая строка (не из одних пробелов)
+function isChatSettings(value: unknown): value is ChatSettings {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"city" in value &&
+		typeof value.city === "string" &&
+		value.city.trim() !== ""
+	);
+}
+
+// Читает настройки чата. Если их нет (или в KV лежит что-то не то: не JSON, нет поля city,
+// city не строка и т.п.) - null, и бот просто попросит написать /city
 export async function getChatSettings(memory: Memory): Promise<ChatSettings | null> {
 	try {
-		const settings = await memory.kv.get<ChatSettings>(String(memory.chatId), "json");
-		return typeof settings?.city === "string" && settings.city ? settings : null;
+		const value = await memory.kv.get<unknown>(String(memory.chatId), "json");
+		return isChatSettings(value) ? { city: value.city.trim() } : null;
 	} catch (error) {
 		console.error(
 			"Не удалось прочитать настройки чата:",

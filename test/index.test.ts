@@ -168,10 +168,44 @@ it("/city без города подсказывает, как пользова�
 	expect(await env.CITY_KV.get("42")).toBeNull();
 });
 
-it("испорченная запись в KV не ломает бота", async () => {
-	await env.CITY_KV.put("42", "это не json");
+// Всё, что лежит в KV не по правилам ChatSettings { city: string }
+const BAD_KV_VALUES: Record<string, string> = {
+	"не JSON": "это не json",
+	"обрезанный JSON": '{"city": "Аст',
+	"нет поля city": '{"town":"Астана"}',
+	"пустой объект": "{}",
+	"JSON null": "null",
+	"JSON число": "123",
+	"JSON строка": '"Астана"',
+	"JSON массив": '["Астана"]',
+	"city не строка": '{"city":123}',
+	"city пустой": '{"city":""}',
+	"city из пробелов": '{"city":"   "}',
+	"пустая запись": "",
+};
 
-	expect(await ask("/weather")).toBe("Напиши /city и свой город");
+for (const [title, value] of Object.entries(BAD_KV_VALUES)) {
+	it(`в KV «${title}»: бот не падает и просит /city`, async () => {
+		await env.CITY_KV.put("42", value);
+
+		const sent = stubApis();
+		const response = await message("/weather");
+
+		expect(response.status).toBe(200);
+		expect(sent).toHaveLength(1);
+		expect(sent[0]?.body.text).toBe("Напиши /city и свой город");
+	});
+}
+
+it("после плохой записи /city всё чинит", async () => {
+	await env.CITY_KV.put("42", '{"town":"Астана"}');
+
+	const sent = stubApis();
+	await message("/city Астана");
+	await message("/weather");
+
+	expect(await env.CITY_KV.get("42")).toBe(JSON.stringify({ city: "Астана" }));
+	expect(sent[1]?.body.text).toContain("Погода: Астана");
 });
 
 it("понимает название города обычным текстом", async () => {
