@@ -2,7 +2,9 @@
 // Telegram сам присылает каждое новое сообщение POST-запросом на адрес /telegram (webhook).
 
 import { env } from "cloudflare:workers";
-import { answerFor, answerForLocation, HELP_TEXT } from "./service.ts";
+import { DEFAULT_LANGUAGE, type Language, MESSAGES } from "./i18n.ts";
+import { answer, answerForLocation } from "./service.ts";
+import { getChatSettings } from "./settings.ts";
 
 // Из всего события нам нужны только чат, текст и геолокация
 interface Update {
@@ -13,16 +15,19 @@ interface Update {
 	};
 }
 
-// Кнопки под полем ввода. Нажатие отправляет боту текст кнопки,
+// Кнопки под полем ввода на языке чата. Нажатие отправляет боту текст кнопки,
 // а последняя кнопка отправляет геолокацию
-const KEYBOARD = {
-	keyboard: [
-		[{ text: "🌤 Алматы" }, { text: "💱 Курс" }, { text: "📦 Всё сразу" }],
-		[{ text: "🏁 Гонка" }, { text: "🪆 Матрёшка" }],
-		[{ text: "📍 Погода рядом", request_location: true }],
-	],
-	resize_keyboard: true,
-};
+function keyboardFor(language: Language) {
+	const { buttons } = MESSAGES[language];
+	return {
+		keyboard: [
+			[{ text: buttons.weather }, { text: buttons.rates }, { text: buttons.all }],
+			[{ text: buttons.race }, { text: buttons.matryoshka }],
+			[{ text: buttons.nearby, request_location: true }],
+		],
+		resize_keyboard: true,
+	};
+}
 
 // Отправляет сообщение через Telegram Bot API
 async function sendMessage(chatId: number, text: string, keyboard?: object): Promise<void> {
@@ -69,18 +74,32 @@ async function handleUpdate(update: Update | null): Promise<void> {
 		return;
 	}
 
+	// Один раз читаем настройки чата из KV: от них зависит язык ответа и приветствие по имени
+	const memory = { kv: env.CITY_KV, chatId: message.chat.id };
+	const settings = await getChatSettings(memory);
+
 	let reply: string;
+	let language: Language = settings.language ?? DEFAULT_LANGUAGE;
+	let menu = false;
 	try {
-		reply = message.location
-			? await answerForLocation(message.location.latitude, message.location.longitude)
-			: await answerFor(message.text ?? "", { kv: env.CITY_KV, chatId: message.chat.id });
+		if (message.location) {
+			reply = await answerForLocation(
+				message.location.latitude,
+				message.location.longitude,
+				language,
+			);
+		} else {
+			const result = await answer(message.text ?? "", memory, settings);
+			({ text: reply, language, menu } = result);
+		}
 	} catch (error) {
 		console.error("Не удалось подготовить ответ:", error);
-		reply = "Не удалось получить данные, попробуйте чуть позже.";
+		reply = MESSAGES[language].fetchFailed;
 	}
 
-	// Кнопки показываем вместе с подсказкой (в группах Telegram не разрешает кнопку геолокации)
-	const keyboard = isPrivate && reply === HELP_TEXT ? KEYBOARD : undefined;
+	// Кнопки показываем вместе с подсказкой и после смены языка
+	// (в группах Telegram не разрешает кнопку геолокации)
+	const keyboard = isPrivate && menu ? keyboardFor(language) : undefined;
 	await sendMessage(message.chat.id, reply, keyboard);
 }
 

@@ -1,8 +1,19 @@
 // Слой запросов к API. Здесь получаем данные из интернета.
 // Подробное объяснение всех Promise - в файле PROMISES.md
 
-// Пользователь ошибся (нет такого города и т.п.): текст такой ошибки можно показать ему
-export class UserError extends Error {}
+import { LANGUAGES, type Language, type Messages } from "./i18n.ts";
+
+// Пользователь ошибся (нет такого города и т.п.): текст такой ошибки можно показать ему.
+// Текст зависит от языка чата, поэтому ошибка хранит не готовую строку, а функцию:
+// ей передают тексты нужного языка (см. i18n.ts), и она возвращает сообщение
+export class UserError extends Error {
+	readonly render: (t: Messages) => string;
+
+	constructor(render: (t: Messages) => string) {
+		super("UserError");
+		this.render = render;
+	}
+}
 
 export interface Place {
 	name: string;
@@ -59,33 +70,43 @@ function fetchJson<T>(url: string): Promise<T> {
 
 // ---------- Города ----------
 
-// Уже найденные города запоминаем, чтобы не искать повторно
-const knownPlaces = new Map<string, Place>([
-	["алматы", { name: "Алматы", country: "KZ", latitude: 43.24, longitude: 76.89 }],
-]);
+// Уже найденные города запоминаем, чтобы не искать повторно.
+// Название города зависит от языка ("Алматы" / "Almaty"), поэтому в ключе есть и язык
+const knownPlaces = new Map<string, Place>();
+
+const ALMATY_NAMES: Record<Language, string> = { ru: "Алматы", kk: "Алматы", en: "Almaty" };
+for (const language of LANGUAGES) {
+	for (const spelling of ["алматы", "almaty"]) {
+		knownPlaces.set(`${language}:${spelling}`, {
+			name: ALMATY_NAMES[language],
+			country: "KZ",
+			latitude: 43.24,
+			longitude: 76.89,
+		});
+	}
+}
 
 interface GeocodingResponse {
 	results?: { name: string; country_code?: string; latitude: number; longitude: number }[];
 }
 
-// Название города -> координаты
-export function findCity(query: string): Promise<Place> {
+// Название города -> координаты (имя города вернётся на языке чата)
+export function findCity(query: string, language: Language): Promise<Place> {
 	const key = query.trim().toLowerCase();
-	const known = knownPlaces.get(key);
+	const cacheKey = `${language}:${key}`;
+	const known = knownPlaces.get(cacheKey);
 	if (known) {
 		// [Promise.resolve] - готовый успешный Promise: идти в интернет не нужно,
 		// но функция всё равно возвращает Promise, как и в обычном случае
 		return Promise.resolve(known);
 	}
 
-	const url = `https://geocoding-api.open-meteo.com/v1/search?count=1&language=ru&name=${encodeURIComponent(key)}`;
+	const url = `https://geocoding-api.open-meteo.com/v1/search?count=1&language=${language}&name=${encodeURIComponent(key)}`;
 	return fetchJson<GeocodingResponse>(url).then((data) => {
 		const found = data.results?.[0];
 		if (!found) {
 			// throw внутри then превращает Promise в отклонённый (rejected)
-			throw new UserError(
-				`Не нашёл город «${query.trim()}». Напишите название в именительном падеже, например: Астана\nПомощь: /help`,
-			);
+			throw new UserError((t) => t.cityNotFound(query.trim()));
 		}
 		const place: Place = {
 			name: found.name,
@@ -93,7 +114,7 @@ export function findCity(query: string): Promise<Place> {
 			latitude: found.latitude,
 			longitude: found.longitude,
 		};
-		knownPlaces.set(key, place);
+		knownPlaces.set(cacheKey, place);
 		return place;
 	});
 }

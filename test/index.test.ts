@@ -1,6 +1,7 @@
 import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, expect, it, vi } from "vite-plus/test";
+import { LANGUAGES, MESSAGES, parseLanguage } from "../src/i18n.ts";
 import { answerFor } from "../src/service.ts";
 
 interface Sent {
@@ -370,4 +371,340 @@ it("отклоняет чужие адреса, методы и не-JSON", asyn
 	expect((await SELF.fetch("https://example.com/")).status).toBe(404);
 	expect((await SELF.fetch("https://example.com/telegram")).status).toBe(405);
 	expect((await post("не json")).status).toBe(400);
+});
+
+// ---------- Поля ChatSettings: name, age, country ----------
+
+// Тексты кнопок, которые бот прислал вместе с сообщением
+function buttonTexts(reply: Sent | undefined): string[] {
+	const markup = reply?.body.reply_markup as { keyboard: { text: string }[][] } | undefined;
+	return markup?.keyboard.flat().map((button) => button.text) ?? [];
+}
+
+// Что сейчас лежит в KV для чата 42 (уже разобранный JSON)
+function stored(chatId = 42) {
+	return env.CITY_KV.get(String(chatId), "json");
+}
+
+it("/name, /age и /country сохраняют поля, а старые настройки остаются", async () => {
+	const sent = stubApis();
+	await message("/city Астана");
+	await message("/name Айгуль");
+	await message("/age 25");
+	await message("/country Казахстан");
+
+	expect(await stored()).toEqual({ city: "Астана", name: "Айгуль", age: 25, country: "Казахстан" });
+	expect(sent.slice(1).map((item) => item.body.text)).toEqual([
+		"Приятно познакомиться, Айгуль! ✅",
+		"Запомнил возраст: 25 ✅",
+		"Запомнил страну: Казахстан ✅",
+	]);
+});
+
+it("команды настроек без значения подсказывают, как ими пользоваться", async () => {
+	expect(await ask("/name")).toBe("После команды напиши своё имя, например: /name Айгуль");
+	expect(await ask("/age")).toBe("После команды напиши свой возраст, например: /age 25");
+	expect(await ask("/country")).toBe("После команды напиши страну, например: /country Казахстан");
+	expect(await stored()).toBeNull();
+});
+
+it("/age принимает только целое число от 1 до 120", async () => {
+	for (const bad of ["abc", "0", "121", "-5", "2.5", "25 лет", "1000"]) {
+		expect(await ask(`/age ${bad}`)).toBe("Возраст - целое число от 1 до 120, например: /age 25");
+	}
+	expect(await stored()).toBeNull();
+
+	for (const good of ["1", "120"]) {
+		expect(await ask(`/age ${good}`)).toBe(`Запомнил возраст: ${good} ✅`);
+	}
+});
+
+it("/name и /country не принимают слишком длинное и слишком короткое", async () => {
+	expect(await ask(`/name ${"а".repeat(51)}`)).toBe("Имя должно быть от 1 до 50 символов.");
+	expect(await ask("/country К")).toBe("Название страны должно быть от 2 до 56 символов.");
+	expect(await stored()).toBeNull();
+});
+
+it("/settings показывает всё, что бот запомнил", async () => {
+	expect(await ask("/settings")).toBe("Пока ничего не запомнил. Например: /city Астана");
+
+	const sent = stubApis();
+	await message("/city Астана");
+	await message("/name Айгуль");
+	await message("/age 25");
+	await message("/country Казахстан");
+	await message("/lang kk");
+	await message("/settings");
+
+	expect(sent.at(-1)?.body.text).toBe(
+		[
+			"⚙️ Мен сен туралы не білемін:",
+			"Қала: Астана",
+			"Аты: Айгуль",
+			"Жасы: 25",
+			"Елі: Казахстан",
+			"Тіл: Қазақша",
+		].join("\n"),
+	);
+});
+
+it("бот здоровается по имени", async () => {
+	const sent = stubApis();
+	await message("/start");
+	await message("/name Айгуль");
+	await message("/start");
+
+	expect(sent[0]?.body.text).toMatch(/^Привет! /);
+	expect(sent[2]?.body.text).toMatch(/^Привет, Айгуль! /);
+});
+
+it("плохое поле в KV отбрасывается, остальные поля остаются", async () => {
+	await env.CITY_KV.put(
+		"42",
+		JSON.stringify({ city: "Астана", name: "", age: "25", country: 5, language: "de", extra: 1 }),
+	);
+
+	expect(await ask("/settings")).toBe("⚙️ Что я о тебе помню:\nГород: Астана");
+});
+
+it("смена одного поля не стирает остальные, лишние поля не хранятся", async () => {
+	await env.CITY_KV.put("42", JSON.stringify({ city: "Астана", age: 30, extra: "x" }));
+
+	await ask("/name Айгуль");
+
+	expect(await stored()).toEqual({ city: "Астана", age: 30, name: "Айгуль" });
+});
+
+// ---------- Три языка: русский, казахский, английский ----------
+
+it("/lang понимает код, название языка и разный регистр", () => {
+	expect(["ru", "RU", "русский", "Russian"].map(parseLanguage)).toEqual(["ru", "ru", "ru", "ru"]);
+	expect(["kk", "KZ", "қазақша", "казахский", "Kazakh"].map(parseLanguage)).toEqual([
+		"kk",
+		"kk",
+		"kk",
+		"kk",
+		"kk",
+	]);
+	expect(["en", "English", "английский", " EN "].map(parseLanguage)).toEqual([
+		"en",
+		"en",
+		"en",
+		"en",
+	]);
+	expect(parseLanguage("fr")).toBeUndefined();
+});
+
+it("/lang без языка и с неизвестным языком ничего не меняет", async () => {
+	expect(await ask("/lang")).toContain("Выбери язык: /lang ru");
+	expect(await ask("/lang fr")).toBe(
+		"Не знаю такого языка. Доступны: ru, kk, en. Например: /lang kk",
+	);
+	expect(await stored()).toBeNull();
+});
+
+it("по умолчанию бот говорит по-русски", async () => {
+	expect(await ask("/weather")).toBe("Напиши /city и свой город");
+});
+
+it("/lang kk переключает бота на казахский и сохраняет язык в KV", async () => {
+	const sent = stubApis();
+	await message("/lang kk");
+	await message("/weather");
+	await message("/rates");
+	await message("/weather Астана");
+	await message("/city Абракадабра");
+
+	expect(await stored()).toEqual({ language: "kk" });
+	expect(sent.map((item) => item.body.text)).toEqual([
+		"Тіл: қазақша ✅",
+		"/city деп жазып, өз қалаңды көрсет",
+		expect.stringContaining("Валюта бағамы (теңгемен):"),
+		"Ауа райы: Астана, XX\nТемпература: -5 °C\nЖел: 2.7 км/сағ",
+		expect.stringContaining("«Абракадабра» қаласы табылмады"),
+	]);
+});
+
+it("/lang en переключает бота на английский", async () => {
+	const sent = stubApis();
+	await message("/lang английский");
+	await message("/weather");
+	await message("/rates");
+	await message("/weather Астана");
+	await message("/city Абракадабра");
+	await message("Астана vs Токио");
+	await message("гонка Астана");
+
+	expect(await stored()).toEqual({ language: "en" });
+	expect(sent.map((item) => item.body.text)).toEqual([
+		"Language: English ✅",
+		"Write /city and your city",
+		expect.stringContaining("Exchange rates (in tenge):"),
+		"Weather: Астана, XX\nTemperature: -5 °C\nWind: 2.7 km/h",
+		expect.stringContaining('I could not find the city "Абракадабра"'),
+		"⚖️ Comparison (from warm to cold):\n1. Токио: 30 °C\n2. Астана: -5 °C",
+		"A race needs at least two cities: race Almaty, Astana",
+	]);
+});
+
+it("/lang ru возвращает русский", async () => {
+	await ask("/lang en");
+
+	expect(await ask("/lang ru")).toBe("Язык: русский ✅");
+	expect(await ask("/weather")).toBe("Напиши /city и свой город");
+});
+
+it("язык не стирает город, а город не стирает язык", async () => {
+	const sent = stubApis();
+	await message("/city Астана");
+	await message("/lang en");
+	await message("/weather");
+	await message("/city Лондон");
+
+	expect(await stored()).toEqual({ city: "Лондон", language: "en" });
+	expect(sent[2]?.body.text).toBe("Weather: Астана, XX\nTemperature: -5 °C\nWind: 2.7 km/h");
+});
+
+it("у каждого чата свой язык", async () => {
+	const sent = stubApis();
+	await message("/lang en", "private", 1);
+	await message("/lang kk", "private", 2);
+	await message("/weather", "private", 1);
+	await message("/weather", "private", 2);
+	await message("/weather", "private", 3);
+
+	expect(sent.slice(2).map((item) => item.body.text)).toEqual([
+		"Write /city and your city",
+		"/city деп жазып, өз қалаңды көрсет",
+		"Напиши /city и свой город",
+	]);
+});
+
+it("неизвестный язык в KV - русский, а город при этом остаётся", async () => {
+	await env.CITY_KV.put("42", JSON.stringify({ language: "de", city: "Астана" }));
+
+	expect(await ask("/weather")).toContain("Погода: Астана");
+});
+
+it("английская подсказка и ошибка сервиса на языке чата", async () => {
+	await ask("/lang en");
+
+	expect(await ask("/start")).toContain("Commands: /city /weather");
+	expect(await ask("/weather Астана", { apiDown: true })).toBe(
+		"Could not get the data, please try again a bit later.",
+	);
+});
+
+it("геолокация отвечает на языке чата", async () => {
+	await ask("/lang kk");
+
+	const sent = stubApis();
+	await post(
+		JSON.stringify({
+			message: { chat: { id: 42, type: "private" }, location: { latitude: 52, longitude: 1 } },
+		}),
+	);
+
+	expect(sent[0]?.body.text).toBe(
+		"📍 Жақын маңдағы ауа райы:\nТемпература: 10 °C\nЖел: 2.7 км/сағ",
+	);
+});
+
+for (const language of LANGUAGES) {
+	const m = MESSAGES[language];
+
+	it(`[${language}] кнопки на языке чата, и каждая кнопка работает`, async () => {
+		await env.CITY_KV.put("42", JSON.stringify({ language }));
+
+		const sent = stubApis();
+		await message("/start");
+
+		const texts = buttonTexts(sent[0]);
+		expect(texts).toEqual(Object.values(m.buttons));
+
+		// Нажимаем все кнопки, кроме геолокации: ни одна не должна привести к подсказке
+		const help = m.help();
+		for (const text of texts.filter((text) => text !== m.buttons.nearby)) {
+			await message(text);
+			const reply = sent.at(-1)?.body;
+			expect(reply?.text, text).not.toBe(help);
+			expect(reply?.reply_markup, text).toBeUndefined();
+		}
+
+		const replies = sent.slice(1).map((item) => item.body.text);
+		expect(replies[0]).toContain(`${m.temperature}: 4.6 °C`); // кнопка погоды
+		expect(replies[1]).toContain(m.ratesTitle); // кнопка курса
+		expect(replies[2]).toContain(m.ratesTitle); // «Всё сразу»: и погода, и курс
+		expect(replies[2]).toContain(`${m.temperature}: 4.6 °C`);
+		expect(replies[3]).toContain("🥇"); // гонка
+		expect(replies[4]).toContain(m.matryoshkaTitle); // матрёшка
+	});
+}
+
+it("/lang сразу присылает кнопки на новом языке", async () => {
+	const sent = stubApis();
+	await message("/lang en");
+
+	expect(buttonTexts(sent[0])).toContain("💱 Rates");
+});
+
+it("тексты на всех трёх языках переведены полностью", () => {
+	const reference = MESSAGES.ru;
+	// Аргументы, с которыми вызываем функции-тексты: все они должны попасть в ответ
+	const calls: Record<string, unknown[]> = {
+		help: [],
+		cityNotFound: ["@@1"],
+		tooManyCities: [77],
+		weatherIn: ["@@1"],
+		ratesSource: ["@@1", "@@2"],
+		raceWinner: ["@@1"],
+		raceDidNotStart: ["@@1"],
+		raceDropped: ["@@1"],
+		matryoshkaBig: ["@@1", "@@2", 11, 22],
+		matryoshkaMiddle: [33],
+		matryoshkaSmall: ["@@1"],
+		citySaved: ["@@1"],
+		nameSaved: ["@@1"],
+		ageSaved: [44],
+		countrySaved: ["@@1"],
+	};
+
+	for (const language of LANGUAGES) {
+		const m = MESSAGES[language];
+		// Те же ключи, что в русском: забытый перевод здесь сразу заметен
+		expect(Object.keys(m).toSorted(), language).toEqual(Object.keys(reference).toSorted());
+
+		for (const [key, value] of Object.entries(m)) {
+			if (typeof value === "string") {
+				expect(value.trim(), `${language}.${key}`).not.toBe("");
+			} else if (typeof value === "function") {
+				const args = calls[key];
+				expect(args, `нет примера вызова для ${key}`).toBeDefined();
+				const text = (value as (...args: unknown[]) => string)(...(args ?? []));
+				expect(text.trim(), `${language}.${key}`).not.toBe("");
+				for (const arg of args ?? []) {
+					expect(text, `${language}.${key}`).toContain(String(arg));
+				}
+			} else {
+				// advice и buttons: те же вложенные ключи и непустые тексты
+				const nested = value as Record<string, string>;
+				expect(Object.keys(nested).toSorted(), `${language}.${key}`).toEqual(
+					Object.keys(reference[key as "advice" | "buttons"]).toSorted(),
+				);
+				for (const text of Object.values(nested)) {
+					expect(text.trim(), `${language}.${key}`).not.toBe("");
+				}
+			}
+		}
+		expect(m.help("@@имя"), language).toContain("@@имя");
+	}
+
+	// Казахский и английский - настоящие переводы, а не копия русского
+	for (const language of ["kk", "en"] as const) {
+		const m = MESSAGES[language];
+		expect(m.noCity).not.toBe(reference.noCity);
+		expect(m.ratesTitle).not.toBe(reference.ratesTitle);
+		expect(m.langSaved).not.toBe(reference.langSaved);
+		expect(m.help()).not.toBe(reference.help());
+	}
 });

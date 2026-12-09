@@ -1,4 +1,5 @@
 // Функции бота: понимает сообщение, получает данные (api.ts) и готовит текст ответа.
+// Все тексты лежат в i18n.ts на трёх языках (ru, kk, en), язык берётся из настроек чата.
 // Подробное объяснение всех Promise - в файле PROMISES.md
 
 import {
@@ -10,124 +11,252 @@ import {
 	type Rates,
 	UserError,
 } from "./api.ts";
-import { getChatSettings, type Memory, saveChatSettings } from "./settings.ts";
+import { DEFAULT_LANGUAGE, type Language, MESSAGES, type Messages, parseLanguage } from "./i18n.ts";
+import {
+	type ChatSettings,
+	getChatSettings,
+	type Memory,
+	saveChatSettings,
+	validAge,
+	validCountry,
+	validName,
+} from "./settings.ts";
 
-const DEFAULT_CITY = "Алматы";
-const RACE_CITIES = ["Алматы", "Астана", "Шымкент"];
+// Город по умолчанию и города для гонки зависят от языка: "Алматы" / "Almaty"
+const DEFAULT_CITY: Record<Language, string> = { ru: "Алматы", kk: "Алматы", en: "Almaty" };
+const RACE_CITIES: Record<Language, string[]> = {
+	ru: ["Алматы", "Астана", "Шымкент"],
+	kk: ["Алматы", "Астана", "Шымкент"],
+	en: ["Almaty", "Astana", "Shymkent"],
+};
 const MAX_CITIES = 5;
 
-export const HELP_TEXT = [
-	"Привет! Я знаю погоду в любом городе и курс валют.",
-	"",
-	"Можно писать обычными словами:",
-	"🏠 /city Астана - запомнить мой город (потом /weather покажет его погоду)",
-	"🌤 Астана - погода в городе",
-	"📍 отправьте геолокацию - погода рядом с вами",
-	"💱 курс - курс валют",
-	"📦 всё Астана - погода и курс вместе",
-	"⚖️ Алматы vs Астана - сравнить города",
-	"🏁 гонка Алматы, Лондон, Токио - чей ответ придёт первым",
-	"🪆 матрёшка Шымкент - запросы внутри запросов",
-	"",
-	"Команды: /city /weather /rates /all /race /matryoshka /help",
-].join("\n");
+// "📦 Всё сразу" / "📦 Бәрі бірден" / "📦 All at once": лишние слова после команды
+const AT_ONCE = /^(?:сразу|бірден|at once)\s*/i;
 
-export const NO_CITY_TEXT = "Напиши /city и свой город";
+// Всё, что нужно, чтобы ответить одному чату
+interface Context {
+	memory: Memory | undefined; // откуда брать и куда писать настройки (в тестах можно без KV)
+	settings: ChatSettings; // настройки чата, прочитанные из KV
+	language: Language; // язык ответа (меняется командой /lang)
+	menu: boolean; // true, если вместе с ответом нужно показать кнопки
+}
+
+function messages(ctx: Context): Messages {
+	return MESSAGES[ctx.language];
+}
 
 // ---------- Оформление текста ----------
 
-function weatherLines(title: string, forecast: Forecast): string {
+function weatherLines(title: string, forecast: Forecast, m: Messages): string {
 	return [
 		title,
-		`Температура: ${forecast.current.temperature_2m} °C`,
-		`Ветер: ${forecast.current.wind_speed_10m} км/ч`,
+		`${m.temperature}: ${forecast.current.temperature_2m} °C`,
+		`${m.wind}: ${forecast.current.wind_speed_10m} ${m.kmh}`,
 	].join("\n");
 }
 
-function ratesLines(rates: Rates): string {
+function ratesLines(rates: Rates, m: Messages): string {
 	// Курсы даны к доллару, поэтому тенге за 1 евро или 1 рубль = KZT / EUR (или RUB)
 	return [
-		"Курс валют (в тенге):",
+		m.ratesTitle,
 		`1 USD = ${rates.KZT.toFixed(2)} KZT`,
 		`1 EUR = ${(rates.KZT / rates.EUR).toFixed(2)} KZT`,
 		`1 RUB = ${(rates.KZT / rates.RUB).toFixed(2)} KZT`,
-		`Источник: ${rates.source}, дата: ${rates.date}`,
+		m.ratesSource(rates.source, rates.date),
 	].join("\n");
 }
 
 // ---------- Погода и курс ----------
 
 // [async/await] - удобная запись цепочки: ждём город, потом по его координатам погоду
-async function weatherText(city: string): Promise<string> {
-	const place = await findCity(city);
+async function weatherText(city: string, ctx: Context): Promise<string> {
+	const place = await findCity(city, ctx.language);
 	const forecast = await getForecast(place);
-	return weatherLines(`Погода: ${place.name}, ${place.country}`, forecast);
+	return weatherLines(
+		messages(ctx).weatherIn(`${place.name}, ${place.country}`),
+		forecast,
+		messages(ctx),
+	);
 }
 
-// ---------- Запомненный город (Workers KV) ----------
-
-// /city Астана: проверяем, что такой город есть, и сохраняем его в KV под id чата
-async function saveCityText(city: string, memory: Memory | undefined): Promise<string> {
-	if (!city) {
-		return "После команды напиши город, например: /city Астана";
-	}
-	if (!memory) {
-		throw new Error("Память бота (CITY_KV) недоступна");
-	}
-
-	const place = await findCity(city); // если города нет, получится UserError с понятным текстом
-	await saveChatSettings(memory, { city: place.name });
-	return `Запомнил город: ${place.name} ✅\nТеперь /weather покажет погоду для него.`;
-}
-
-// /weather без города: берём город, который этот чат запомнил командой /city
-async function savedCityWeatherText(memory: Memory | undefined): Promise<string> {
-	const settings = memory ? await getChatSettings(memory) : null;
-	return settings ? weatherText(settings.city) : NO_CITY_TEXT;
-}
-
-export async function answerForLocation(latitude: number, longitude: number): Promise<string> {
+export async function answerForLocation(
+	latitude: number,
+	longitude: number,
+	language: Language = DEFAULT_LANGUAGE,
+): Promise<string> {
+	const m = MESSAGES[language];
 	const forecast = await getForecast({ latitude, longitude });
-	return weatherLines("📍 Погода рядом с вами:", forecast);
+	return weatherLines(m.weatherNearby, forecast, m);
 }
 
-function ratesText(): Promise<string> {
-	return getRates().then(ratesLines);
+function ratesText(ctx: Context): Promise<string> {
+	return getRates().then((rates) => ratesLines(rates, messages(ctx)));
 }
 
 // Берёт текст из завершившегося Promise, а если он завершился ошибкой - запасной текст
-function textOr(result: PromiseSettledResult<string>, fallback: string): string {
+function textOr(result: PromiseSettledResult<string>, fallback: string, m: Messages): string {
 	if (result.status === "fulfilled") {
 		return result.value;
 	}
 	if (result.reason instanceof UserError) {
-		return result.reason.message;
+		return result.reason.render(m);
 	}
 	console.error(fallback, result.reason);
 	return fallback;
 }
 
 // [Promise.allSettled] ждёт ВСЕ запросы, даже если какой-то упал
-async function allText(city: string): Promise<string> {
-	const [weather, rates] = await Promise.allSettled([weatherText(city), ratesText()]);
+async function allText(city: string, ctx: Context): Promise<string> {
+	const m = messages(ctx);
+	const [weather, rates] = await Promise.allSettled([weatherText(city, ctx), ratesText(ctx)]);
 
-	return [
-		textOr(weather, "Погода сейчас недоступна."),
-		textOr(rates, "Курс валют сейчас недоступен."),
-	].join("\n\n");
+	return [textOr(weather, m.weatherUnavailable, m), textOr(rates, m.ratesUnavailable, m)].join(
+		"\n\n",
+	);
+}
+
+// ---------- Настройки чата (Workers KV) ----------
+
+function requireMemory(ctx: Context): Memory {
+	if (!ctx.memory) {
+		throw new Error("Память бота (CITY_KV) недоступна");
+	}
+	return ctx.memory;
+}
+
+// Меняет одно-два поля, остальные настройки чата остаются как были
+async function remember(ctx: Context, patch: ChatSettings): Promise<void> {
+	const memory = requireMemory(ctx);
+	ctx.settings = { ...ctx.settings, ...patch };
+	await saveChatSettings(memory, ctx.settings);
+}
+
+// /city Астана: проверяем, что такой город есть, и сохраняем его в KV под id чата
+async function saveCityText(city: string, ctx: Context): Promise<string> {
+	const m = messages(ctx);
+	if (!city) {
+		return m.cityPrompt;
+	}
+	requireMemory(ctx);
+
+	const place = await findCity(city, ctx.language); // если города нет, получится UserError
+	await remember(ctx, { city: place.name });
+	return m.citySaved(place.name);
+}
+
+async function saveNameText(text: string, ctx: Context): Promise<string> {
+	const m = messages(ctx);
+	if (!text) {
+		return m.namePrompt;
+	}
+	requireMemory(ctx);
+
+	const name = validName(text);
+	if (name === undefined) {
+		return m.nameInvalid;
+	}
+	await remember(ctx, { name });
+	return m.nameSaved(name);
+}
+
+async function saveAgeText(text: string, ctx: Context): Promise<string> {
+	const m = messages(ctx);
+	if (!text) {
+		return m.agePrompt;
+	}
+	requireMemory(ctx);
+
+	// Только цифры: "25" подходит, "25 лет", "-5" и "2.5" - нет
+	const age = /^\d{1,3}$/.test(text) ? validAge(Number(text)) : undefined;
+	if (age === undefined) {
+		return m.ageInvalid;
+	}
+	await remember(ctx, { age });
+	return m.ageSaved(age);
+}
+
+async function saveCountryText(text: string, ctx: Context): Promise<string> {
+	const m = messages(ctx);
+	if (!text) {
+		return m.countryPrompt;
+	}
+	requireMemory(ctx);
+
+	const country = validCountry(text);
+	if (country === undefined) {
+		return m.countryInvalid;
+	}
+	await remember(ctx, { country });
+	return m.countrySaved(country);
+}
+
+// /lang kk: после смены языка и ответ, и кнопки сразу приходят на новом языке
+async function saveLanguageText(text: string, ctx: Context): Promise<string> {
+	if (!text) {
+		return messages(ctx).langPrompt;
+	}
+	requireMemory(ctx);
+
+	const language = parseLanguage(text);
+	if (language === undefined) {
+		return messages(ctx).langUnknown;
+	}
+	await remember(ctx, { language });
+	ctx.language = language;
+	ctx.menu = true;
+	return messages(ctx).langSaved;
+}
+
+// /settings: всё, что бот запомнил об этом чате
+function settingsText(ctx: Context): string {
+	const m = messages(ctx);
+	const { city, name, age, country, language } = ctx.settings;
+	const rows: string[] = [];
+
+	if (city !== undefined) {
+		rows.push(`${m.labelCity}: ${city}`);
+	}
+	if (name !== undefined) {
+		rows.push(`${m.labelName}: ${name}`);
+	}
+	if (age !== undefined) {
+		rows.push(`${m.labelAge}: ${age}`);
+	}
+	if (country !== undefined) {
+		rows.push(`${m.labelCountry}: ${country}`);
+	}
+	if (language !== undefined) {
+		rows.push(`${m.labelLanguage}: ${MESSAGES[language].languageName}`);
+	}
+
+	return rows.length > 0 ? [m.settingsTitle, ...rows].join("\n") : m.settingsEmpty;
+}
+
+// /weather без города: берём город, который этот чат запомнил командой /city
+function savedCityWeatherText(ctx: Context): Promise<string> | string {
+	const { city } = ctx.settings;
+	return city === undefined ? messages(ctx).noCity : weatherText(city, ctx);
+}
+
+// Подсказка. Имя, если бот его знает, попадает в приветствие. Кнопки показываем вместе с ней
+function helpText(ctx: Context): string {
+	ctx.menu = true;
+	return messages(ctx).help(ctx.settings.name);
 }
 
 // ---------- Сравнение городов ----------
 
 // [Promise.all] ждёт все города сразу. Если хотя бы один упал, сравнивать нечего - ошибка
-async function compareText(cities: string[]): Promise<string> {
+async function compareText(cities: string[], ctx: Context): Promise<string> {
+	const m = messages(ctx);
 	if (cities.length < 2) {
-		throw new UserError("Для сравнения нужно два города, например: Алматы vs Астана");
+		throw new UserError((t) => t.compareNeedTwo);
 	}
 
 	const results = await Promise.all(
 		cities.map(async (city) => {
-			const place = await findCity(city);
+			const place = await findCity(city, ctx.language);
 			const forecast = await getForecast(place);
 			return { name: place.name, temperature: forecast.current.temperature_2m };
 		}),
@@ -135,32 +264,33 @@ async function compareText(cities: string[]): Promise<string> {
 
 	const sorted = results.toSorted((a, b) => b.temperature - a.temperature);
 	return [
-		"⚖️ Сравнение (от тёплого к холодному):",
+		m.compareTitle,
 		...sorted.map((city, index) => `${index + 1}. ${city.name}: ${city.temperature} °C`),
 	].join("\n");
 }
 
 // ---------- Гонка ----------
 
-async function raceText(cities: string[]): Promise<string> {
+async function raceText(cities: string[], ctx: Context): Promise<string> {
+	const m = messages(ctx);
 	if (cities.length < 2) {
-		throw new UserError("Для гонки нужно хотя бы два города: гонка Алматы, Астана");
+		throw new UserError((t) => t.raceNeedTwo);
 	}
 
 	// Сначала все выходят на старт (ищем координаты), чтобы старт был честным
-	const lookups = await Promise.allSettled(cities.map((city) => findCity(city)));
+	const lookups = await Promise.allSettled(cities.map((city) => findCity(city, ctx.language)));
 	const racers: Place[] = [];
 	const absent: string[] = [];
 	lookups.forEach((lookup, index) => {
 		if (lookup.status === "fulfilled") {
 			racers.push(lookup.value);
 		} else {
-			absent.push(`🚧 ${cities[index]} - не вышел на старт`);
+			absent.push(m.raceDidNotStart(cities[index] ?? ""));
 		}
 	});
 
 	if (racers.length === 0) {
-		throw new UserError("Ни один город не вышел на старт. Проверьте названия.");
+		throw new UserError((t) => t.raceNoStarters);
 	}
 
 	const start = Date.now();
@@ -187,14 +317,15 @@ async function raceText(cities: string[]): Promise<string> {
 		}
 		// Причину пишем в лог, пользователю - короткое сообщение
 		console.error(`Гонка, ${racers[index]?.name}:`, run.reason);
-		return [`🚧 ${racers[index]?.name} - сошёл с дистанции`];
+		return [m.raceDropped(racers[index]?.name ?? "")];
 	});
 
 	return [
-		`🏁 Гонка! Победитель: ${winner.name}`,
+		m.raceWinner(winner.name),
 		"",
 		...table.map(
-			(run, index) => `${medals[index] ?? "▫️"} ${run.name}: ${run.ms} мс, ${run.temperature} °C`,
+			(run, index) =>
+				`${medals[index] ?? "▫️"} ${run.name}: ${run.ms} ${m.ms}, ${run.temperature} °C`,
 		),
 		...dropped,
 		...absent,
@@ -204,38 +335,39 @@ async function raceText(cities: string[]): Promise<string> {
 // ---------- Матрёшка ----------
 
 // [new Promise] - создаём Promise вручную: resolve - успех, reject - ошибка
-function adviceFor(forecast: Forecast): Promise<string> {
+function adviceFor(forecast: Forecast, m: Messages): Promise<string> {
 	return new Promise((resolve, reject) => {
 		const temperature = forecast.current.temperature_2m;
 
 		if (!Number.isFinite(temperature)) {
 			reject(new Error("В ответе нет температуры"));
 		} else if (temperature < 0) {
-			resolve("мороз, наденьте шапку и тёплую куртку 🧣");
+			resolve(m.advice.freezing);
 		} else if (temperature < 15) {
-			resolve("прохладно, возьмите куртку 🧥");
+			resolve(m.advice.cool);
 		} else if (temperature < 28) {
-			resolve("комфортно, хорошее время для прогулки 🚶");
+			resolve(m.advice.comfortable);
 		} else {
-			resolve("жарко, пейте воду 🥤");
+			resolve(m.advice.hot);
 		}
 	});
 }
 
 // Матрёшка из then: каждый следующий Promise лежит ВНУТРИ предыдущего,
 // потому что ему нужен результат предыдущего (и все внешние переменные видны внутри)
-function matryoshkaText(city: string): Promise<string> {
-	return findCity(city).then((place) =>
+function matryoshkaText(city: string, ctx: Context): Promise<string> {
+	const m = messages(ctx);
+	return findCity(city, ctx.language).then((place) =>
 		getForecast(place).then((forecast) =>
-			adviceFor(forecast).then((advice) =>
+			adviceFor(forecast, m).then((advice) =>
 				[
-					"🪆 Матрёшка Promise",
+					m.matryoshkaTitle,
 					"",
-					`1️⃣ Большая (findCity): «${city}» это ${place.name}, координаты ${place.latitude}, ${place.longitude}`,
-					`  2️⃣ Средняя (getForecast): по координатам ${forecast.current.temperature_2m} °C`,
-					`    3️⃣ Маленькая (adviceFor): по температуре совет: ${advice}`,
+					m.matryoshkaBig(city, place.name, place.latitude, place.longitude),
+					m.matryoshkaMiddle(forecast.current.temperature_2m),
+					m.matryoshkaSmall(advice),
 					"",
-					"Каждая кукла открывается только после предыдущей.",
+					m.matryoshkaFooter,
 				].join("\n"),
 			),
 		),
@@ -252,7 +384,7 @@ function parseCities(text: string): string[] {
 		.filter(Boolean);
 
 	if (cities.length > MAX_CITIES) {
-		throw new UserError(`Можно не больше ${MAX_CITIES} городов за раз.`);
+		throw new UserError((t) => t.tooManyCities(MAX_CITIES));
 	}
 	return cities;
 }
@@ -261,7 +393,7 @@ function normalize(word: string): string {
 	return word.toLowerCase().replaceAll("ё", "е");
 }
 
-function route(text: string, memory: Memory | undefined): Promise<string> | string {
+function route(text: string, ctx: Context): Promise<string> | string {
 	// Убираем эмодзи в начале (их присылают кнопки) и знаки в конце
 	const clean = text
 		.trim()
@@ -273,67 +405,125 @@ function route(text: string, memory: Memory | undefined): Promise<string> | stri
 	const word = normalize((first.split("@")[0] ?? "").replace(/^\//, ""));
 	const args = rest.join(" ");
 
+	// Команды понимаем на всех трёх языках, с косой чертой и без неё
 	switch (word) {
 		case "":
 		case "start":
 		case "help":
+		case "menu":
+		case "hi":
+		case "hello":
 		case "помощь":
 		case "меню":
 		case "привет":
 		case "салем":
 		case "здравствуйте":
-			return HELP_TEXT;
+		case "көмек":
+		case "сәлем":
+			return helpText(ctx);
 		case "city":
 		case "город":
-			return saveCityText(args, memory);
+		case "қала":
+			return saveCityText(args, ctx);
+		case "name":
+		case "имя":
+		case "аты":
+			return saveNameText(args, ctx);
+		case "age":
+		case "возраст":
+		case "жас":
+			return saveAgeText(args, ctx);
+		case "country":
+		case "страна":
+			return saveCountryText(args, ctx);
+		case "lang":
+		case "language":
+		case "язык":
+		case "тіл":
+			return saveLanguageText(args, ctx);
+		case "settings":
+		case "настройки":
+		case "баптаулар":
+			return settingsText(ctx);
 		case "weather":
 		case "погода": {
 			// Город написан в команде - показываем его, иначе берём запомненный
 			const city = args.replace(/^в\s+/i, "");
-			return city ? weatherText(city) : savedCityWeatherText(memory);
+			return city ? weatherText(city, ctx) : savedCityWeatherText(ctx);
 		}
 		case "rates":
 		case "курс":
-			return ratesText();
+		case "бағам":
+			return ratesText(ctx);
 		case "all":
 		case "все":
-			return allText(args.replace(/^сразу\s*/i, "") || DEFAULT_CITY);
+		case "бәрі":
+			return allText(args.replace(AT_ONCE, "") || DEFAULT_CITY[ctx.language], ctx);
 		case "race":
-		case "гонка": {
+		case "гонка":
+		case "жарыс": {
 			const cities = parseCities(args);
-			return raceText(cities.length > 0 ? cities : RACE_CITIES);
+			return raceText(cities.length > 0 ? cities : RACE_CITIES[ctx.language], ctx);
 		}
 		case "matryoshka":
 		case "матрешка":
-			return matryoshkaText(args || DEFAULT_CITY);
+			return matryoshkaText(args || DEFAULT_CITY[ctx.language], ctx);
 		case "compare":
 		case "сравни":
-			return compareText(parseCities(args));
+		case "салыстыр":
+			return compareText(parseCities(args), ctx);
 	}
 
 	if (first.startsWith("/")) {
-		return HELP_TEXT; // незнакомая команда
+		return helpText(ctx); // незнакомая команда
 	}
 	if (/\s(?:vs|против)\s/i.test(clean)) {
-		return compareText(parseCities(clean));
+		return compareText(parseCities(clean), ctx);
 	}
 	// Короткий текст из букв считаем названием города
 	if (/^\p{L}[\p{L}\s'’-]{1,40}$/u.test(clean) && rest.length < 3) {
-		return weatherText(clean);
+		return weatherText(clean, ctx);
 	}
-	return HELP_TEXT;
+	return helpText(ctx);
 }
 
-// Принимает текст сообщения и возвращает текст ответа
-// memory - откуда брать запомненный город чата (в тестах без KV можно не передавать)
-export function answerFor(text: string, memory?: Memory): Promise<string> {
-	// [Promise.try] запускает функцию и всегда даёт Promise: и обычная строка,
-	// и ошибка через throw попадут в одну цепочку
-	return Promise.try(() => route(text, memory)).catch((error: unknown) => {
-		// [.catch] - ошибки пользователя превращаем в понятный ответ, остальные передаём дальше
+// Ответ бота: текст, язык (на нём собирать кнопки) и нужно ли показать кнопки
+export interface Answer {
+	text: string;
+	language: Language;
+	menu: boolean;
+}
+
+// Принимает текст сообщения и возвращает ответ.
+// memory - откуда брать настройки чата (в тестах без KV можно не передавать);
+// settings - если вы уже прочитали их из KV, передайте, чтобы не читать второй раз
+export async function answer(
+	text: string,
+	memory?: Memory,
+	settings?: ChatSettings,
+): Promise<Answer> {
+	const loaded = settings ?? (memory ? await getChatSettings(memory) : {});
+	const ctx: Context = {
+		memory,
+		settings: loaded,
+		language: loaded.language ?? DEFAULT_LANGUAGE,
+		menu: false,
+	};
+
+	try {
+		// [await] внутри try: и обычная строка, и ошибка через throw попадают в один блок
+		const reply = await route(text, ctx);
+		return { text: reply, language: ctx.language, menu: ctx.menu };
+	} catch (error) {
+		// Ошибки пользователя превращаем в понятный ответ на его языке, остальные передаём дальше
 		if (error instanceof UserError) {
-			return error.message;
+			return { text: error.render(messages(ctx)), language: ctx.language, menu: false };
 		}
 		throw error;
-	});
+	}
+}
+
+// То же самое, но только текст ответа
+export async function answerFor(text: string, memory?: Memory): Promise<string> {
+	return (await answer(text, memory)).text;
 }
